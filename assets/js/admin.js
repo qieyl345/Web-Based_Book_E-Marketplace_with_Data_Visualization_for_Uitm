@@ -120,6 +120,23 @@ async function loadDashboardData() {
     }
 }
 
+// Attempts remain in transaction history. Only completed orders earn commission.
+function isCompletedSale(txn) {
+    return txn.status === 'completed';
+}
+
+function earnedCommissionSen(txn) {
+    if (!isCompletedSale(txn)) return 0;
+
+    // Manual and automated payouts store different fields. Older records only have the fee.
+    const amount = txn.commissionCollected ?? txn.commissionAmount ?? txn.commissionFee;
+    return Number.isFinite(amount) && amount >= 0 ? Math.round(amount * 100) : 0;
+}
+
+function totalEarnedCommission(transactions) {
+    return transactions.reduce((sen, txn) => sen + earnedCommissionSen(txn), 0) / 100;
+}
+
 async function loadStats() {
     console.log('[ADMIN] loadStats called');
     try {
@@ -148,7 +165,7 @@ async function loadStats() {
         });
 
         // Calculate total commission
-        const totalCommission = allTransactions.reduce((sum, txn) => sum + (txn.commissionFee || 0), 0);
+        const totalCommission = totalEarnedCommission(allTransactions);
         console.log('[ADMIN] Total commission:', totalCommission);
 
         console.log('[ADMIN] Fetching users from Firebase...');
@@ -479,7 +496,7 @@ async function loadCharts() {
                 data: {
                     labels: salesData.labels,
                     datasets: [{
-                        label: 'Transactions',
+                        label: 'Completed sales',
                         data: salesData.data,
                         borderColor: '#005C99',
                         backgroundColor: 'rgba(0, 92, 153, 0.1)',
@@ -656,107 +673,53 @@ async function loadCharts() {
 }
 
 function calculateSalesTrend() {
-    const last7Days = [];
-    const data = [];
-
-    for (let i = 6; i >= 0; i--) {
-        const date = new Date();
-        date.setDate(date.getDate() - i);
-        const dateStr = date.toLocaleDateString('en-MY', { month: 'short', day: 'numeric' });
-        last7Days.push(dateStr);
-
-        const count = allTransactions.filter(txn => {
-            const txnDate = new Date(txn.createdAt);
-            return txnDate.toDateString() === date.toDateString();
-        }).length;
-
-        data.push(count);
-    }
-
-    return { labels: last7Days, data };
+    return calculateSalesTrendWithFilter('7');
 }
 
 function calculateRevenueTrend() {
-    const last7Days = [];
-    const data = [];
-
-    for (let i = 6; i >= 0; i--) {
-        const date = new Date();
-        date.setDate(date.getDate() - i);
-        const dateStr = date.toLocaleDateString('en-MY', { month: 'short', day: 'numeric' });
-        last7Days.push(dateStr);
-
-        const revenue = allTransactions
-            .filter(txn => {
-                const txnDate = new Date(txn.createdAt);
-                return txnDate.toDateString() === date.toDateString();
-            })
-            .reduce((sum, txn) => sum + (txn.commissionFee || 0), 0);
-
-        data.push(revenue.toFixed(2));
-    }
-
-    return { labels: last7Days, data };
+    return calculateRevenueTrendWithFilter('7');
 }
 
-function calculateTopSellers() {
-    const sellerData = {};
-
-    // Add defensive check for empty transactions
-    if (!allTransactions || allTransactions.length === 0) {
-        return { labels: ['No Data'], data: [0], colors: ['#94a3b8'] };
+// Use item prices so a multi-seller order only credits each seller's own books.
+function completedSellerStats(transactions) {
+    const sellers = Object.create(null);
+    for (const txn of transactions) {
+        if (!isCompletedSale(txn) || !Array.isArray(txn.items)) continue;
+        for (const item of txn.items) {
+            const book = item?.bookDetails;
+            if (!book?.sellerId && !book?.sellerName) continue;
+            const key = book.sellerId || 'name:' + book.sellerName;
+            if (!sellers[key]) {
+                sellers[key] = {
+                    id: book.sellerId, name: book.sellerName || 'Unknown',
+                    sales: 0, revenue: 0, ratings: []
+                };
+            }
+            sellers[key].sales++;
+            sellers[key].revenue += Number(book.price) || 0;
+        }
     }
+    return sellers;
+}
 
-    allTransactions.forEach(txn => {
-        if (txn.items && Array.isArray(txn.items)) {
-            txn.items.forEach(item => {
-                // Add null checks for bookDetails and seller info
-                if (item && item.bookDetails && item.bookDetails.sellerName) {
-                    const sellerName = item.bookDetails.sellerName;
-                    const sellerId = item.bookDetails.sellerId;
-                    const price = item.bookDetails.price || 0;
-
-                    if (!sellerData[sellerName]) {
-                        sellerData[sellerName] = { revenue: 0, sellerId: sellerId, role: null };
-                    }
-                    sellerData[sellerName].revenue += price;
-                }
-            });
-        }
-    });
-
-    // Look up seller roles from allUsers
-    Object.keys(sellerData).forEach(sellerName => {
-        const sellerId = sellerData[sellerName].sellerId;
-        const user = allUsers.find(u => u.id === sellerId || u.uid === sellerId);
-        if (user) {
-            sellerData[sellerName].role = user.role || 'student';
-        } else {
-            sellerData[sellerName].role = 'student'; // Default to student
-        }
-    });
-
-    const sorted = Object.entries(sellerData)
-        .sort((a, b) => b[1].revenue - a[1].revenue)
+function calculateTopSellers(transactions = allTransactions) {
+    const sorted = Object.values(completedSellerStats(transactions))
+        .sort((a, b) => b.revenue - a.revenue)
         .slice(0, 5);
-
-    // Handle case when no sellers were found
-    if (sorted.length === 0) {
-        return { labels: ['No Data'], data: [0], colors: ['#94a3b8'] };
+    if (!sorted.length) {
+        return { labels: ['No Data'], data: [0], colors: ['#94a3b8'], roles: [] };
     }
 
-    // Role-based colors: Student = Blue (#3b82f6), Staff = Purple (#8b5cf6)
-    const roleColors = {
-        'student': '#3b82f6',  // Blue
-        'staff': '#8b5cf6',    // Purple
-        'admin': '#ef4444'     // Red (just in case)
-    };
-
+    const roles = sorted.map(seller => {
+        const user = seller.id && allUsers.find(u => u.id === seller.id || u.uid === seller.id);
+        return user?.role || 'student';
+    });
+    const roleColors = { student: '#3b82f6', staff: '#8b5cf6', admin: '#ef4444' };
     return {
-        labels: sorted.map(([name]) => name.length > 15 ? name.substring(0, 15) + '...' : name),
-        data: sorted.map(([, info]) => info.revenue),
-        colors: sorted.map(([, info]) => roleColors[info.role] || '#3b82f6'),
-        roles: sorted.map(([, info]) => info.role)
+        labels: sorted.map(({ name }) => name.length > 15 ? name.substring(0, 15) + '...' : name),
+        data: sorted.map(seller => seller.revenue),
+        colors: roles.map(role => roleColors[role] || roleColors.student),
+        roles
     };
 }
 
@@ -839,7 +802,7 @@ function exportTransactionsToCSV() {
         'Seller Email',
         'Book Title',
         'Book Price (RM)',
-        'Commission (RM)',
+        'Earned Commission (RM)',
         'Total Amount (RM)',
         'Status',
         'Payment Method'
@@ -862,7 +825,7 @@ function exportTransactionsToCSV() {
             sellerEmail,
             `"${bookTitle.replace(/"/g, '""')}"`, // Escape quotes in title
             bookPrice.toFixed(2),
-            (txn.commissionFee || 0).toFixed(2),
+            (earnedCommissionSen(txn) / 100).toFixed(2),
             (txn.amount || 0).toFixed(2),
             txn.status || 'N/A',
             txn.paymentMethod || 'FPX'
@@ -1618,98 +1581,55 @@ function updateRevenueChart(range) {
     showChartLoading('revenueChart', false);
 }
 
-function calculateSalesTrendWithFilter(range) {
-    if (range === 'all') {
-        // Show all time - group by month or week based on data span
-        return calculateAllTimeSalesTrend();
+// Both charts use the original transaction date. Date keys avoid parsing localised labels.
+function completedTrend(range, valueOf) {
+    const monthly = range === 'all';
+    const buckets = new Map();
+    if (!monthly) {
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        for (let offset = Number(range) - 1; offset >= 0; offset--) {
+            const day = new Date(today);
+            day.setDate(day.getDate() - offset);
+            buckets.set(day.getTime(), 0);
+        }
     }
 
-    const days = parseInt(range);
-    const labels = [];
-    const data = [];
-
-    for (let i = days - 1; i >= 0; i--) {
-        const date = new Date();
-        date.setDate(date.getDate() - i);
-        const dateStr = date.toLocaleDateString('en-MY', { month: 'short', day: 'numeric' });
-        labels.push(dateStr);
-
-        const count = allTransactions.filter(txn => {
-            const txnDate = new Date(txn.createdAt);
-            return txnDate.toDateString() === date.toDateString();
-        }).length;
-
-        data.push(count);
+    for (const txn of allTransactions) {
+        if (!isCompletedSale(txn) || txn.createdAt == null) continue;
+        const date = new Date(txn.createdAt);
+        if (!Number.isFinite(date.getTime())) continue;
+        date.setHours(0, 0, 0, 0);
+        if (monthly) date.setDate(1);
+        const key = date.getTime();
+        if (monthly || buckets.has(key)) {
+            buckets.set(key, (buckets.get(key) || 0) + valueOf(txn));
+        }
     }
 
-    return { labels, data };
+    const keys = Array.from(buckets.keys()).sort((a, b) => a - b);
+    const format = monthly ? { month: 'short', year: 'numeric' } : { month: 'short', day: 'numeric' };
+    return {
+        labels: keys.map(key => new Date(key).toLocaleDateString('en-MY', format)),
+        data: keys.map(key => buckets.get(key))
+    };
 }
 
-function calculateAllTimeSalesTrend() {
-    // Group all transactions by month
-    const monthlyData = {};
-
-    allTransactions.forEach(txn => {
-        const date = new Date(txn.createdAt);
-        const monthYear = date.toLocaleDateString('en-MY', { month: 'short', year: 'numeric' });
-        monthlyData[monthYear] = (monthlyData[monthYear] || 0) + 1;
-    });
-
-    const sortedMonths = Object.keys(monthlyData).sort((a, b) => {
-        return new Date(a) - new Date(b);
-    });
-
-    return {
-        labels: sortedMonths,
-        data: sortedMonths.map(month => monthlyData[month])
-    };
+function calculateSalesTrendWithFilter(range) {
+    return completedTrend(range, () => 1);
 }
 
 function calculateRevenueTrendWithFilter(range) {
-    if (range === 'all') {
-        return calculateAllTimeRevenueTrend();
-    }
+    const { labels, data } = completedTrend(range, earnedCommissionSen);
+    return { labels, data: data.map(sen => (sen / 100).toFixed(2)) };
+}
 
-    const days = parseInt(range);
-    const labels = [];
-    const data = [];
-
-    for (let i = days - 1; i >= 0; i--) {
-        const date = new Date();
-        date.setDate(date.getDate() - i);
-        const dateStr = date.toLocaleDateString('en-MY', { month: 'short', day: 'numeric' });
-        labels.push(dateStr);
-
-        const revenue = allTransactions
-            .filter(txn => {
-                const txnDate = new Date(txn.createdAt);
-                return txnDate.toDateString() === date.toDateString();
-            })
-            .reduce((sum, txn) => sum + (txn.commissionFee || 0), 0);
-
-        data.push(revenue.toFixed(2));
-    }
-
-    return { labels, data };
+function calculateAllTimeSalesTrend() {
+    return calculateSalesTrendWithFilter('all');
 }
 
 function calculateAllTimeRevenueTrend() {
-    const monthlyRevenue = {};
-
-    allTransactions.forEach(txn => {
-        const date = new Date(txn.createdAt);
-        const monthYear = date.toLocaleDateString('en-MY', { month: 'short', year: 'numeric' });
-        monthlyRevenue[monthYear] = (monthlyRevenue[monthYear] || 0) + (txn.commissionFee || 0);
-    });
-
-    const sortedMonths = Object.keys(monthlyRevenue).sort((a, b) => {
-        return new Date(a) - new Date(b);
-    });
-
-    return {
-        labels: sortedMonths,
-        data: sortedMonths.map(month => monthlyRevenue[month].toFixed(2))
-    };
+    return calculateRevenueTrendWithFilter('all');
 }
 
 // ===== UPDATE FUNCTIONS FOR REMAINING CHARTS =====
@@ -1784,55 +1704,11 @@ async function updateOfferFunnelChart(range) {
 // ===== CALCULATION FUNCTIONS WITH FILTERS =====
 
 function calculateTopSellersWithFilter(range) {
-    let filteredTransactions = allTransactions;
-
-    if (range !== 'all') {
-        const days = parseInt(range);
-        const cutoffDate = new Date();
-        cutoffDate.setDate(cutoffDate.getDate() - days);
-        filteredTransactions = allTransactions.filter(txn => new Date(txn.createdAt) >= cutoffDate);
-    }
-
-    const sellerData = {};
-    filteredTransactions.forEach(txn => {
-        if (txn.items && Array.isArray(txn.items)) {
-            txn.items.forEach(item => {
-                const sellerName = item.bookDetails?.sellerName || 'Unknown Seller';
-                const sellerId = item.bookDetails?.sellerId;
-                const price = item.bookDetails?.price || 0;
-
-                if (!sellerData[sellerName]) {
-                    sellerData[sellerName] = { revenue: 0, sellerId: sellerId, role: null };
-                }
-                sellerData[sellerName].revenue += price;
-            });
-        }
-    });
-
-    // Look up seller roles from allUsers
-    Object.keys(sellerData).forEach(sellerName => {
-        const sellerId = sellerData[sellerName].sellerId;
-        const user = allUsers.find(u => u.id === sellerId || u.uid === sellerId);
-        sellerData[sellerName].role = user?.role || 'student';
-    });
-
-    const sortedSellers = Object.entries(sellerData)
-        .sort((a, b) => b[1].revenue - a[1].revenue)
-        .slice(0, 5);
-
-    // Role-based colors
-    const roleColors = {
-        'student': '#3b82f6',
-        'staff': '#8b5cf6',
-        'admin': '#ef4444'
-    };
-
-    return {
-        labels: sortedSellers.map(([name]) => name.length > 15 ? name.substring(0, 15) + '...' : name),
-        data: sortedSellers.map(([, info]) => info.revenue),
-        colors: sortedSellers.map(([, info]) => roleColors[info.role] || '#3b82f6'),
-        roles: sortedSellers.map(([, info]) => info.role)
-    };
+    if (range === 'all') return calculateTopSellers();
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - Number(range) + 1);
+    return calculateTopSellers(allTransactions.filter(txn => new Date(txn.createdAt) >= start));
 }
 
 function calculateSubjectDistributionWithFilter(range) {
@@ -2706,26 +2582,7 @@ async function loadSellerLeaderboard() {
     if (!tableBody) return;
 
     try {
-        // Calculate seller stats from transactions
-        const sellerStats = {};
-
-        allTransactions.forEach(txn => {
-            if (!txn.items || txn.status === 'cancelled') return;
-
-            txn.items.forEach(item => {
-                const sellerId = item.bookDetails?.sellerId;
-                const sellerName = item.bookDetails?.sellerName || 'Unknown';
-                const price = item.bookDetails?.price || 0;
-
-                if (!sellerId) return;
-
-                if (!sellerStats[sellerId]) {
-                    sellerStats[sellerId] = { name: sellerName, sales: 0, revenue: 0, ratings: [] };
-                }
-                sellerStats[sellerId].sales++;
-                sellerStats[sellerId].revenue += price;
-            });
-        });
+        const sellerStats = completedSellerStats(allTransactions);
 
         // Fetch feedback to calculate actual seller ratings
         try {
@@ -2944,11 +2801,7 @@ function refreshDashboardStats() {
     if (totalTransactionsEl) totalTransactionsEl.textContent = allTransactions.length;
     if (totalUsersEl) totalUsersEl.textContent = allUsers.length;
 
-    // Recalculate commission
-    let totalCommission = 0;
-    allTransactions.forEach(txn => {
-        totalCommission += txn.commissionFee || 0;
-    });
+    const totalCommission = totalEarnedCommission(allTransactions);
     const totalCommissionEl = document.getElementById('totalCommission');
     if (totalCommissionEl) totalCommissionEl.textContent = formatCurrency(totalCommission);
 
@@ -2964,6 +2817,8 @@ function refreshDashboardStats() {
 
     const currentRevenueFilter = document.getElementById('revenueFilter')?.value || 'all';
     updateRevenueChart(currentRevenueFilter);
+    updateTopSellersChart(document.getElementById('topSellersFilter')?.value || 'all');
+    loadSellerLeaderboard();
 }
 
 // Disable real-time listeners (cleanup)
@@ -2986,15 +2841,14 @@ function printDashboardReport() {
     // Basic stats
     const stats = {
         transactions: allTransactions.length,
-        commission: document.getElementById('totalCommission')?.textContent || 'RM 0.00',
+        commission: formatCurrency(totalEarnedCommission(allTransactions)),
         users: allUsers.length,
         books: allBooks.length
     };
 
     // Calculate financial summary
-    const totalRevenue = allTransactions.reduce((sum, txn) => sum + (txn.amount || 0), 0);
-    const completedRevenue = allTransactions
-        .filter(txn => txn.status === 'completed')
+    const completedSales = allTransactions.filter(isCompletedSale);
+    const completedRevenue = completedSales
         .reduce((sum, txn) => sum + (txn.amount || 0), 0);
     const pendingEscrow = allTransactions
         .filter(txn => ['payment_held', 'delivered'].includes(txn.status))
@@ -3005,7 +2859,7 @@ function printDashboardReport() {
 
     // Transaction status breakdown
     const statusCounts = {
-        completed: allTransactions.filter(txn => txn.status === 'completed').length,
+        completed: completedSales.length,
         pending: allTransactions.filter(txn => txn.status === 'payment_held').length,
         delivered: allTransactions.filter(txn => txn.status === 'delivered').length,
         warranty: allTransactions.filter(txn => ['warranty_claimed', 'return_sent', 'return_received'].includes(txn.status)).length,
@@ -3017,20 +2871,7 @@ function printDashboardReport() {
     const students = allUsers.filter(u => u.role === 'student').length;
     const staff = allUsers.filter(u => u.role === 'staff').length;
 
-    // Top sellers by transaction count
-    const sellerStats = {};
-    allTransactions.forEach(txn => {
-        const sellerId = txn.items?.[0]?.bookDetails?.sellerId;
-        const sellerName = txn.items?.[0]?.bookDetails?.sellerName || 'Unknown';
-        if (sellerId) {
-            if (!sellerStats[sellerId]) {
-                sellerStats[sellerId] = { name: sellerName, count: 0, revenue: 0 };
-            }
-            sellerStats[sellerId].count++;
-            sellerStats[sellerId].revenue += (txn.amount || 0);
-        }
-    });
-    const topSellers = Object.values(sellerStats)
+    const topSellers = Object.values(completedSellerStats(completedSales))
         .sort((a, b) => b.revenue - a.revenue)
         .slice(0, 5);
 
@@ -3044,7 +2885,7 @@ function printDashboardReport() {
     };
 
     // Recent transactions (last 10)
-    const recentTxns = allTransactions
+    const recentTxns = [...allTransactions]
         .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
         .slice(0, 10);
 
@@ -3117,8 +2958,8 @@ function printDashboardReport() {
             <h2>💰 Financial Summary</h2>
             <div class="stats-grid">
                 <div class="stat-box green">
-                    <div class="stat-value">RM ${completedRevenue.toFixed(2)}</div>
-                    <div class="stat-label">Completed Sales</div>
+                    <div class="stat-value">${completedSales.length}</div>
+                    <div class="stat-label">Completed Orders</div>
                 </div>
                 <div class="stat-box yellow">
                     <div class="stat-value">RM ${pendingEscrow.toFixed(2)}</div>
@@ -3129,8 +2970,8 @@ function printDashboardReport() {
                     <div class="stat-label">Frozen (Disputes)</div>
                 </div>
                 <div class="stat-box purple">
-                    <div class="stat-value">RM ${totalRevenue.toFixed(2)}</div>
-                    <div class="stat-label">Total Revenue</div>
+                    <div class="stat-value">RM ${completedRevenue.toFixed(2)}</div>
+                    <div class="stat-label">Gross Completed Sales</div>
                 </div>
             </div>
 
@@ -3182,7 +3023,7 @@ function printDashboardReport() {
                         <tr>
                             <td>${i + 1}</td>
                             <td>${seller.name}</td>
-                            <td>${seller.count}</td>
+                            <td>${seller.sales}</td>
                             <td>${seller.revenue.toFixed(2)}</td>
                         </tr>
                     `).join('') : '<tr><td colspan="4" style="text-align: center;">No sales data</td></tr>'}

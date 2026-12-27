@@ -97,6 +97,12 @@ Create test accounts in the Firebase project you control. No demo passwords are 
 
 ---
 
+## Dashboard revenue checks
+
+Run `npm test` with Node.js 18 or newer. These tests use sample transactions in memory and require no Firebase credentials or package installation.
+
+Only completed orders count towards sales and earned commission. Reports group these orders by their original transaction date. The dashboard uses the recorded payout commission when available and falls back to the original fee for older completed orders. Failed, refunded and pending attempts stay in transaction history and export with zero earned commission.
+
 ## 📁 Repository Structure
 
 ```text

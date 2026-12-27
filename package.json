@@ -4,6 +4,7 @@
     "description": "UiTM Book e-Marketplace Platform - A peer-to-peer marketplace for textbooks within UiTM Tapah Campus",
     "main": "index.html",
     "scripts": {
+        "test": "node --test tests/admin-revenue.test.js",
         "dev": "npx http-server -p 8080",
         "start": "npx http-server -p 8080",
         "serve": "npx http-server -p 8080 -o",
